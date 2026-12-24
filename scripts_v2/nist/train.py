@@ -38,6 +38,29 @@ parser.add_argument(
         " small files; keep them out of an output directory that is synced or uploaded."
     ),
 )
+parser.add_argument(
+    "--cutoff_mode",
+    choices=("off", "critic", "success_head"),
+    default="off",
+    help="Adaptive episode truncation mode (default: off, bit-for-bit identical to stock UWLab).",
+)
+parser.add_argument(
+    "--cutoff_threshold",
+    type=float,
+    default=None,
+    help="Cutoff threshold (default: auto = 0.01 * R_eff = 0.1 for critic, 0.005 for success_head).",
+)
+parser.add_argument("--cutoff_seconds", type=float, default=1.6, help="Active rollout interval between checks [s].")
+parser.add_argument("--cutoff_reserve", type=float, default=0.15, help="Fraction of episodes in the uncut reserve.")
+parser.add_argument(
+    "--sgs",
+    action=argparse.BooleanOptionalAction,
+    default=None,
+    help="Override reset-bank SGS (default: keep task config, True on NIST).",
+)
+parser.add_argument("--logger", choices=("tensorboard", "wandb"), default="tensorboard")
+parser.add_argument("--wandb_project", type=str, default=None)
+parser.add_argument("--run_name", type=str, default=None)
 add_launcher_args(parser)
 args = parser.parse_args()
 
@@ -48,6 +71,7 @@ from isaaclab.utils.io import dump_yaml
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 from isaaclab_tasks.utils import load_cfg_from_registry, parse_env_cfg
 
+from uwlab_rl.rsl_rl.critic_cutoff import CutoffConfig, attach_cutoff, configure_cutoff
 from uwlab_rl.rsl_rl.runner import AtomicOnPolicyRunner
 
 import uwlab_tasks  # noqa: F401
@@ -66,6 +90,8 @@ def main(cfg):
     )
     params = cfg.events.reset_positioning.params
     params["buffer_size"] = args.buffer_size
+    if args.sgs is not None:
+        params["sgs"] = bool(args.sgs)
     args.output.mkdir(parents=True, exist_ok=True)
     if not args.collect_only and not args.resume and any(args.output.glob("model_*.pt")):
         raise FileExistsError(f"Training output already contains checkpoints: {args.output}")
@@ -98,6 +124,13 @@ def main(cfg):
     cfg.physics_evidence_dir = str(
         args.physics_evidence_dir / rank_output.name if args.physics_evidence_dir else rank_output / "physics"
     )
+    cutoff_cfg = CutoffConfig(
+        mode=args.cutoff_mode,
+        check_seconds=args.cutoff_seconds,
+        threshold=args.cutoff_threshold,
+        reserve_frac=args.cutoff_reserve,
+    )
+    configure_cutoff(cfg, cutoff_cfg)
     env = gym.make(args.task, cfg=cfg)
     try:
         # Include the collision schemas resolved during environment construction.
@@ -126,12 +159,17 @@ def main(cfg):
             return
         agent = load_cfg_from_registry(args.task, "rsl_rl_cfg_entry_point")
         agent.seed = args.seed
-        agent.logger = "tensorboard"
+        agent.logger = args.logger
+        if args.wandb_project is not None:
+            agent.wandb_project = args.wandb_project
+        if args.run_name is not None:
+            agent.run_name = args.run_name
         agent.save_interval = min(args.save_interval, args.max_iterations)
         dump_yaml(str(rank_output / "agent.yaml"), agent)
         runner = AtomicOnPolicyRunner(
             RslRlVecEnvWrapper(env), agent.to_dict(), log_dir=str(args.output), device=cfg.sim.device
         )
+        attach_cutoff(runner, cutoff_cfg)
         if args.resume:
             runner.load(str(args.resume.resolve()), map_location=cfg.sim.device)
         # RSL-RL stores the index of the last completed update and continues after it.

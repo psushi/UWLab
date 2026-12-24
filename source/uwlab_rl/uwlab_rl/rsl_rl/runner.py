@@ -73,6 +73,9 @@ class AtomicOnPolicyRunner(OnPolicyRunner):
         curriculum = _curriculum_state(env.unwrapped) if env is not None else {}
         if curriculum:
             infos["env_curriculum"] = curriculum
+        cutoff = getattr(self, "_cutoff_controller", None)
+        if cutoff is not None:
+            infos["critic_cutoff"] = cutoff.state_dict()
         state["infos"] = infos
         temporary = Path(path).with_suffix(".pt.tmp")
         torch.save(state, temporary)
@@ -83,4 +86,7 @@ class AtomicOnPolicyRunner(OnPolicyRunner):
         infos = super().load(path, *args, **kwargs)  # RSL-RL returns the checkpoint's ``infos``
         if infos and infos.get("env_curriculum"):
             _restore_curriculum_state(self.env.unwrapped, infos["env_curriculum"])
+        cutoff = getattr(self, "_cutoff_controller", None)
+        if cutoff is not None and infos and infos.get("critic_cutoff"):
+            cutoff.load_state_dict(infos["critic_cutoff"])
         return infos
