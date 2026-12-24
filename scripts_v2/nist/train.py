@@ -58,6 +58,11 @@ parser.add_argument(
     default=None,
     help="Override reset-bank SGS (default: keep task config, True on NIST).",
 )
+parser.add_argument(
+    "--no_gravity_curriculum",
+    action="store_true",
+    help="Disable NIST gravity curriculum and run at fixed -9.81 m/s^2 from iteration 0.",
+)
 parser.add_argument("--logger", choices=("tensorboard", "wandb"), default="tensorboard")
 parser.add_argument("--wandb_project", type=str, default=None)
 parser.add_argument("--run_name", type=str, default=None)
@@ -92,6 +97,15 @@ def main(cfg):
     params["buffer_size"] = args.buffer_size
     if args.sgs is not None:
         params["sgs"] = bool(args.sgs)
+    if args.no_gravity_curriculum:
+        if getattr(cfg, "curriculum", None) is not None and hasattr(cfg.curriculum, "gravity"):
+            cfg.curriculum.gravity = None
+        cfg.sim.gravity = (0.0, 0.0, -9.81)
+        if getattr(cfg.events, "variable_gravity", None) is not None:
+            cfg.events.variable_gravity.params["gravity_distribution_params"] = (
+                (0.0, 0.0, -9.81),
+                (0.0, 0.0, -9.81),
+            )
     args.output.mkdir(parents=True, exist_ok=True)
     if not args.collect_only and not args.resume and any(args.output.glob("model_*.pt")):
         raise FileExistsError(f"Training output already contains checkpoints: {args.output}")
