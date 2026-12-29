@@ -48,7 +48,13 @@ parser.add_argument(
     "--cutoff_threshold",
     type=float,
     default=None,
-    help="Cutoff threshold (default: auto = 0.01 * R_eff = 0.1 for critic, 0.005 for success_head).",
+    help="Lower cutoff threshold (default: auto = 0.01 * R_eff = 0.1 for critic, 0.005 for success_head).",
+)
+parser.add_argument(
+    "--cutoff_upper_threshold",
+    type=float,
+    default=None,
+    help="Optional upper cutoff threshold to early-stop mastered states (e.g. 0.90 or 0.95 on success_head).",
 )
 parser.add_argument("--cutoff_seconds", type=float, default=1.6, help="Active rollout interval between checks [s].")
 parser.add_argument("--cutoff_reserve", type=float, default=0.15, help="Fraction of episodes in the uncut reserve.")
@@ -142,6 +148,7 @@ def main(cfg):
         mode=args.cutoff_mode,
         check_seconds=args.cutoff_seconds,
         threshold=args.cutoff_threshold,
+        upper_threshold=args.cutoff_upper_threshold,
         reserve_frac=args.cutoff_reserve,
     )
     configure_cutoff(cfg, cutoff_cfg)

@@ -49,6 +49,7 @@ class CutoffConfig:
     mode: str = "off"
     check_seconds: float = 1.6
     threshold: float | None = None
+    upper_threshold: float | None = None
     reserve_frac: float = 0.15
     success_head_lr: float = 3e-4
     success_head_epochs: int = 5
@@ -64,6 +65,10 @@ class CutoffConfig:
             raise ValueError(f"check_seconds must be positive, got {self.check_seconds}.")
         if not 0.0 <= self.reserve_frac < 1.0:
             raise ValueError(f"reserve_frac must be in [0, 1), got {self.reserve_frac}.")
+        if self.upper_threshold is not None and self.threshold is not None and self.upper_threshold <= self.threshold:
+            raise ValueError(
+                f"upper_threshold ({self.upper_threshold}) must be strictly greater than threshold ({self.threshold})."
+            )
 
 
 def _distributed_normalizer_update(normalizer: nn.Module, x: torch.Tensor, is_distributed: bool) -> None:
@@ -379,6 +384,14 @@ class CriticCutoffController:
         else:
             self.threshold = 0.0
 
+        self.upper_threshold: float | None = (
+            float(cfg.upper_threshold) if (cfg.upper_threshold is not None and cfg.mode != "off") else None
+        )
+        if self.upper_threshold is not None and self.upper_threshold <= self.threshold:
+            raise ValueError(
+                f"Resolved upper_threshold ({self.upper_threshold}) must exceed threshold ({self.threshold})."
+            )
+
         self.is_distributed = bool(getattr(runner, "is_distributed", False))
         self.gpu_global_rank = int(getattr(runner, "gpu_global_rank", 0))
         self.gpu_world_size = int(getattr(runner, "gpu_world_size", 1))
@@ -392,12 +405,14 @@ class CriticCutoffController:
         self.active = cfg.mode != "off"
         self.protected: torch.Tensor | None = None
         self.flagged: torch.Tensor | None = None
+        self.flagged_upper: torch.Tensor | None = None
         self._rng: torch.Generator | None = None
         if self.active:
             seed = int(runner.cfg.get("seed", 42)) + 10007 + 997 * self.gpu_global_rank
             self._rng = torch.Generator(device=self.device).manual_seed(seed)
             self.protected = torch.rand(self.num_envs, generator=self._rng, device=self.device) < cfg.reserve_frac
             self.flagged = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+            self.flagged_upper = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
 
         # Optional undiscounted SuccessHead.
         self.success_head: SuccessHead | None = None
@@ -413,6 +428,7 @@ class CriticCutoffController:
 
         # Per-step transient handoff between evaluate_pre_reset() and process_env_step().
         self._last_cut_mask = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._last_cut_is_upper = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._last_cut_bootstrap_v = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         self._last_cut_bootstrap_p = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         self._last_cut_steps_remaining = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
@@ -432,7 +448,11 @@ class CriticCutoffController:
             "reserve_successes": 0.0,
             "reserve_flagged": 0.0,
             "reserve_flagged_successes": 0.0,
+            "reserve_flagged_upper": 0.0,
+            "reserve_flagged_upper_failures": 0.0,
             "cuts": 0.0,
+            "lower_cuts": 0.0,
+            "upper_cuts": 0.0,
             "episodes": 0.0,
             "steps_saved": 0.0,
         }
@@ -446,6 +466,7 @@ class CriticCutoffController:
             meta = {
                 **asdict(cfg),
                 "resolved_threshold": self.threshold,
+                "resolved_upper_threshold": self.upper_threshold,
                 "every_steps": self.every,
                 "step_dt": self.step_dt,
                 "max_episode_length": self.max_episode_length,
@@ -480,12 +501,16 @@ class CriticCutoffController:
             "natural_timeouts": 0.0,
             "safety_terms": 0.0,
             "cuts": 0.0,
+            "lower_cuts": 0.0,
+            "upper_cuts": 0.0,
             "checks": 0.0,
             "steps_saved": 0.0,
             "reserve_episodes": 0.0,
             "reserve_successes": 0.0,
             "reserve_flagged": 0.0,
             "reserve_flagged_successes": 0.0,
+            "reserve_flagged_upper": 0.0,
+            "reserve_flagged_upper_failures": 0.0,
             **{f"term_{k}": 0.0 for k in _SAFETY_TERM_CANDIDATES},
             **{f"step_share_{name}": 0.0 for name in self._family_names},
             **{f"reserve_ep_{name}": 0.0 for name in self._family_names},
@@ -508,6 +533,7 @@ class CriticCutoffController:
         zeros = torch.zeros(self.num_envs, dtype=torch.bool, device=env.device)
         with torch.inference_mode(False):
             self._last_cut_mask.zero_()
+            self._last_cut_is_upper.zero_()
             self._last_cut_bootstrap_v.zero_()
             self._last_cut_bootstrap_p.zero_()
             self._last_cut_steps_remaining.zero_()
@@ -540,18 +566,30 @@ class CriticCutoffController:
 
         finite = torch.isfinite(score) & torch.isfinite(critic_v)
         low_sub = finite & (score < self.threshold)
+        if self.upper_threshold is not None:
+            high_sub = finite & (score > self.upper_threshold)
+        else:
+            high_sub = torch.zeros_like(low_sub)
 
-        assert self.protected is not None and self.flagged is not None
-        prot_sub = self.protected[check_ids.to(self.device)]
-        flagged_sub = low_sub & prot_sub
-        cut_sub = low_sub & ~prot_sub
+        assert self.protected is not None and self.flagged is not None and self.flagged_upper is not None
+        check_ids_dev = check_ids.to(self.device)
+        prot_sub = self.protected[check_ids_dev]
+        flagged_low_sub = low_sub & prot_sub
+        flagged_high_sub = high_sub & prot_sub
+        cut_low_sub = low_sub & ~prot_sub
+        cut_high_sub = high_sub & ~prot_sub
+        cut_sub = cut_low_sub | cut_high_sub
 
         with torch.inference_mode(False):
-            if flagged_sub.any():
-                self.flagged[check_ids.to(self.device)[flagged_sub]] = True
+            if flagged_low_sub.any():
+                self.flagged[check_ids_dev[flagged_low_sub]] = True
+            if flagged_high_sub.any():
+                self.flagged_upper[check_ids_dev[flagged_high_sub]] = True
             if cut_sub.any():
-                cut_ids_dev = check_ids.to(self.device)[cut_sub]
+                cut_ids_dev = check_ids_dev[cut_sub]
                 self._last_cut_mask[cut_ids_dev] = True
+                if cut_high_sub.any():
+                    self._last_cut_is_upper[check_ids_dev[cut_high_sub]] = True
                 self._last_cut_bootstrap_v[cut_ids_dev] = critic_v[cut_sub].float()
                 self._last_cut_steps_remaining[cut_ids_dev] = (
                     (self.max_episode_length - ep_len[check_ids[cut_sub]].to(self.device)).clamp_min(0).float()
@@ -658,22 +696,35 @@ class CriticCutoffController:
             if self.active:
                 if effective_cut.any():
                     n_cuts = float(effective_cut.sum().item())
+                    n_upper = float((effective_cut & self._last_cut_is_upper).sum().item())
                     self._iter_counts["cuts"] += n_cuts
+                    self._iter_counts["upper_cuts"] += n_upper
+                    self._iter_counts["lower_cuts"] += n_cuts - n_upper
                     # Note: episode_length_buf was already reset to 0 for cut envs; approximate remaining
                     # via check cadence if needed, or exact pre-reset saved below.
                     self._iter_counts["steps_saved"] += float(self._last_steps_saved_on_cut(effective_cut))
 
-                assert self.protected is not None and self.flagged is not None and self._rng is not None
+                assert (
+                    self.protected is not None
+                    and self.flagged is not None
+                    and self.flagged_upper is not None
+                    and self._rng is not None
+                )
                 done_ids = done_b.nonzero(as_tuple=False).flatten()
                 prot_done = self.protected[done_ids]
                 if prot_done.any():
                     res_ids = done_ids[prot_done]
                     res_succ = success_b[res_ids]
                     res_flag = self.flagged[res_ids]
+                    res_flag_upper = self.flagged_upper[res_ids]
                     self._iter_counts["reserve_episodes"] += float(res_ids.numel())
                     self._iter_counts["reserve_successes"] += float(res_succ.sum().item())
                     self._iter_counts["reserve_flagged"] += float(res_flag.sum().item())
                     self._iter_counts["reserve_flagged_successes"] += float((res_flag & res_succ).sum().item())
+                    self._iter_counts["reserve_flagged_upper"] += float(res_flag_upper.sum().item())
+                    self._iter_counts["reserve_flagged_upper_failures"] += float(
+                        (res_flag_upper & ~res_succ).sum().item()
+                    )
                     if self._last_pre_reset_families is not None and self._family_names:
                         res_fam = self._last_pre_reset_families[res_ids]
                         for i, name in enumerate(self._family_names):
@@ -684,6 +735,7 @@ class CriticCutoffController:
 
                 with torch.inference_mode(False):
                     self.flagged[done_ids] = False
+                    self.flagged_upper[done_ids] = False
                     self.protected[done_ids] = (
                         torch.rand(done_ids.numel(), generator=self._rng, device=self.device) < self.cfg.reserve_frac
                     )
@@ -798,6 +850,10 @@ class CriticCutoffController:
             "train/safety_term_fraction": counts["safety_terms"] / denom_ep,
             "cutoff/cuts_per_iter": counts["cuts"],
             "cutoff/cut_fraction": counts["cuts"] / denom_ep,
+            "cutoff/lower_cuts_per_iter": counts["lower_cuts"],
+            "cutoff/lower_cut_fraction": counts["lower_cuts"] / denom_ep,
+            "cutoff/upper_cuts_per_iter": counts["upper_cuts"],
+            "cutoff/upper_cut_fraction": counts["upper_cuts"] / denom_ep,
             "cutoff/checks": counts["checks"],
             "cutoff/steps_saved": counts["steps_saved"],
             "performance/sec_per_iter": sec_per_iter,
@@ -820,24 +876,36 @@ class CriticCutoffController:
             res_succ = counts["reserve_successes"]
             res_flag = counts["reserve_flagged"]
             res_flag_succ = counts["reserve_flagged_successes"]
+            res_flag_u = counts["reserve_flagged_upper"]
+            res_flag_u_fail = counts["reserve_flagged_upper_failures"]
             extra_stats.update({
                 "cutoff/reserve_episodes": res_ep,
                 "cutoff/reserve_successes": res_succ,
                 "cutoff/reserve_flagged": res_flag,
                 "cutoff/reserve_flagged_successes": res_flag_succ,
+                "cutoff/reserve_flagged_upper": res_flag_u,
+                "cutoff/reserve_flagged_upper_failures": res_flag_u_fail,
                 "cutoff/reserve_success_rate": res_succ / max(res_ep, 1.0),
                 "cutoff/false_cut_rate": res_flag_succ / max(res_flag, 1.0),
                 "cutoff/missed_success_rate": res_flag_succ / max(res_succ, 1.0),
+                "cutoff/false_mastery_rate": res_flag_u_fail / max(res_flag_u, 1.0),
                 "cutoff/cum_false_cut_rate": self._cum_counts["reserve_flagged_successes"]
                 / max(self._cum_counts["reserve_flagged"], 1.0),
                 "cutoff/cum_missed_success_rate": self._cum_counts["reserve_flagged_successes"]
                 / max(self._cum_counts["reserve_successes"], 1.0),
+                "cutoff/cum_false_mastery_rate": self._cum_counts["reserve_flagged_upper_failures"]
+                / max(self._cum_counts["reserve_flagged_upper"], 1.0),
                 "cutoff/cum_cut_fraction": self._cum_counts["cuts"] / max(self._cum_counts["episodes"], 1.0),
             })
+            fam_rates: list[float] = []
             for name in self._family_names:
                 f_ep = counts[f"reserve_ep_{name}"]
                 if f_ep > 0.0:
-                    extra_stats[f"cutoff/reserve_success_rate/{name}"] = counts[f"reserve_succ_{name}"] / f_ep
+                    rate = counts[f"reserve_succ_{name}"] / f_ep
+                    extra_stats[f"cutoff/reserve_success_rate/{name}"] = rate
+                    fam_rates.append(rate)
+            if fam_rates:
+                extra_stats["cutoff/reserve_mean_success_rate"] = sum(fam_rates) / len(fam_rates)
 
         extra_stats.update(self._sh_last_metrics)
         extra_stats.update(self._collect_env_sgs_metrics())
@@ -873,6 +941,7 @@ class CriticCutoffController:
         state: dict[str, Any] = {
             "cfg": asdict(self.cfg),
             "threshold": self.threshold,
+            "upper_threshold": self.upper_threshold,
             "cum_counts": dict(self._cum_counts),
         }
         if self.success_head is not None:

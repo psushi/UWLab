@@ -573,3 +573,83 @@ def test_real_rsl_rl_ppo_and_mlp_encoder_integration(tmp_path):
     assert logged["cutoff/success_head_loss"] > 0.0
     assert all(torch.isfinite(p).all() for p in ctrl.success_head.model.parameters())
 
+
+def test_bandpass_upper_and_lower_cutoff_and_false_mastery(tmp_path):
+    """Band-pass mode cuts p < low and p > high, leaves frontier untouched, and audits False-Mastery."""
+    torch.manual_seed(0)
+    num_envs = 6
+    steps = 2
+    critic = _LinearCritic(dim=4)
+    with torch.no_grad():
+        critic.net.weight.zero_()
+        critic.net.weight[0, 0] = 1.0
+        critic.net.bias.zero_()
+
+    env = _FakeEnv(num_envs=num_envs, max_len=160, enable_cutoff_term=True)
+    ppo = _FakePPO(critic=critic, steps=steps, num_envs=num_envs, gamma=0.99)
+    runner = SimpleNamespace(
+        env=env,
+        alg=ppo,
+        logger=_FakeLogger(str(tmp_path)),
+        device="cpu",
+        is_distributed=False,
+        gpu_global_rank=0,
+        gpu_world_size=1,
+        cfg={"num_steps_per_env": steps, "obs_groups": {"critic": ["proprio"]}, "seed": 7},
+    )
+    ctrl = attach_cutoff(
+        runner,
+        CutoffConfig(mode="success_head", check_seconds=1.6, threshold=0.05, upper_threshold=0.90, reserve_frac=0.5),
+    )
+    # Force SuccessHead logits = obs[:, 0] directly so sigmoid(-6)=0.0025 (<0.05), sigmoid(0)=0.5 (frontier), sigmoid(6)=0.9975 (>0.90).
+    with torch.no_grad():
+        ctrl.success_head.model.net.weight.zero_()
+        ctrl.success_head.model.net.weight[0, 0] = 1.0
+        ctrl.success_head.model.net.bias.zero_()
+
+    # Env layout:
+    #   0: low (p=0.0025), non-reserve -> lower cut
+    #   1: frontier (p=0.50), non-reserve -> NOT cut
+    #   2: high (p=0.9975), non-reserve -> upper cut + bootstrap V=6.0
+    #   3: low (p=0.0025), reserve -> NOT cut, flagged_low, succeeds next step (False-Cut)
+    #   4: high (p=0.9975), reserve -> NOT cut, flagged_upper, fails next step (False-Mastery)
+    #   5: high (p=0.9975), reserve -> NOT cut, flagged_upper, succeeds next step (True Mastery)
+    ctrl.protected[:] = torch.tensor([False, False, False, True, True, True])
+    env.episode_length_buf[:] = 15
+    env.pre_reset_obs.zero_()
+    env.pre_reset_obs[:, 0] = torch.tensor([-6.0, 0.0, 6.0, -6.0, 6.0, 6.0])
+    env.next_raw_reward[:] = 0.0
+
+    obs = TensorDict({"proprio": torch.zeros(num_envs, 4)}, batch_size=[num_envs])
+    act = ppo.act(obs)
+    obs, rew, dones, extras = runner.env.step(act)
+    ppo.process_env_step(obs, rew, dones, extras)
+
+    # Only envs 0 (lower) and 2 (upper) should be cut on step 0.
+    assert dones.tolist() == [1, 0, 1, 0, 0, 0]
+    # Exact pre-reset bootstrap gamma * V(s_{t+1}^{pre-reset}) applied to BOTH lower (-6) and upper (+6) cuts.
+    assert torch.isclose(ppo.storage.rewards[0, 0, 0], torch.tensor(0.99 * -6.0), atol=1e-5)
+    assert torch.isclose(ppo.storage.rewards[0, 2, 0], torch.tensor(0.99 * 6.0), atol=1e-5)
+    assert torch.isclose(ppo.storage.rewards[0, 1, 0], torch.tensor(0.0), atol=1e-5)
+    assert ctrl.flagged.tolist() == [False, False, False, True, False, False]
+    assert ctrl.flagged_upper.tolist() == [False, False, False, False, True, True]
+
+    # Step 1: resolve reserve episodes: env 3 succeeds (false cut), env 4 times out (false mastery), env 5 succeeds.
+    env.next_success = torch.tensor([False, False, False, True, False, True])
+    env.next_timeout = torch.tensor([False, False, False, False, True, False])
+    act = ppo.act(obs)
+    obs, rew, dones, extras = runner.env.step(act)
+    ppo.process_env_step(obs, rew, dones, extras)
+
+    runner.logger.log(0, 0, 1, 0.2, 0.1, {}, {})
+    stats = runner.logger.logged[-1]["stats"]
+    assert stats["cutoff/cuts_per_iter"] == 2.0
+    assert stats["cutoff/lower_cuts_per_iter"] == 1.0
+    assert stats["cutoff/upper_cuts_per_iter"] == 1.0
+    assert stats["cutoff/false_cut_rate"] == pytest.approx(1.0)
+    assert stats["cutoff/false_mastery_rate"] == pytest.approx(0.5)
+    assert stats["cutoff/reserve_flagged_upper"] == 2.0
+    assert stats["cutoff/reserve_flagged_upper_failures"] == 1.0
+    assert "cutoff/reserve_mean_success_rate" in stats
+
+
