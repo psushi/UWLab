@@ -513,6 +513,8 @@ class CriticCutoffController:
             "reserve_flagged_upper_failures": 0.0,
             **{f"term_{k}": 0.0 for k in _SAFETY_TERM_CANDIDATES},
             **{f"step_share_{name}": 0.0 for name in self._family_names},
+            **{f"live_ep_{name}": 0.0 for name in self._family_names},
+            **{f"live_succ_{name}": 0.0 for name in self._family_names},
             **{f"reserve_ep_{name}": 0.0 for name in self._family_names},
             **{f"reserve_succ_{name}": 0.0 for name in self._family_names},
         }
@@ -692,6 +694,15 @@ class CriticCutoffController:
             )
             for name, m in safety_map.items():
                 self._iter_counts[f"term_{name}"] += float((done_b & m.to(self.device)).sum().item())
+            if self._last_pre_reset_families is not None and self._family_names:
+                done_ids_all = done_b.nonzero(as_tuple=False).flatten()
+                done_fam_all = self._last_pre_reset_families[done_ids_all]
+                done_succ_all = success_b[done_ids_all]
+                for i, name in enumerate(self._family_names):
+                    fm = done_fam_all == i
+                    if fm.any():
+                        self._iter_counts[f"live_ep_{name}"] += float(fm.sum().item())
+                        self._iter_counts[f"live_succ_{name}"] += float((fm & done_succ_all).sum().item())
 
             if self.active:
                 if effective_cut.any():
@@ -868,8 +879,16 @@ class CriticCutoffController:
 
         if self._family_names:
             total_step_slots = max(sum(counts[f"step_share_{n}"] for n in self._family_names), 1.0)
+            live_fam_rates: list[float] = []
             for name in self._family_names:
                 extra_stats[f"train/step_share/{name}"] = counts[f"step_share_{name}"] / total_step_slots
+                l_ep = counts[f"live_ep_{name}"]
+                if l_ep > 0.0:
+                    l_rate = counts[f"live_succ_{name}"] / l_ep
+                    extra_stats[f"train/live_success_rate/{name}"] = l_rate
+                    live_fam_rates.append(l_rate)
+            if live_fam_rates:
+                extra_stats["train/live_mean_success_rate"] = sum(live_fam_rates) / len(live_fam_rates)
 
         if self.active:
             res_ep = counts["reserve_episodes"]
